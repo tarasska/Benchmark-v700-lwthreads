@@ -4,6 +4,7 @@
 #pragma once
 
 #include <thread>
+#include <atomic>
 #include <string>
 #include "globals_extern.h"
 #include "plaf.h"
@@ -14,11 +15,11 @@ namespace microbench::workload {
 
 class Timer : public StopCondition {
     PAD;
-    volatile bool stop_;
+    std::atomic<bool> stop_;
     PAD;
     std::thread* stop_thread_;
     PAD;
-    volatile bool is_started_;
+    std::atomic<bool> is_started_;
     PAD;
 
 public:

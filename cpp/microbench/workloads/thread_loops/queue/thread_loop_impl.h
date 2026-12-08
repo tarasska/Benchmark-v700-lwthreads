@@ -15,12 +15,9 @@ namespace microbench::workload::queue {
     __RLU_INIT_THREAD;                                                             \
     __RCU_INIT_THREAD;                                                             \
     papi_create_eventset(tid);                                                     \
-    __sync_fetch_and_add(&this->g->running, 1);                                    \
+    this->g->running.fetch_add(1);                                    \
     __sync_synchronize();                                                          \
-    while (!this->g->start) {                                                      \
-        SOFTWARE_BARRIER;                                                          \
-        TRACE COUTATOMICTID("waiting to start" << std::endl);                      \
-    }                                                                              \
+    this->g->wait_for_start();                                                     \
     GSTATS_SET(threadId, time_thread_start,                                        \
                std::chrono::duration_cast<std::chrono::microseconds>(              \
                    std::chrono::high_resolution_clock::now() - this->g->startTime) \
@@ -30,7 +27,7 @@ namespace microbench::workload::queue {
     DURATION_START(tid);
 
 #define THREAD_MEASURED_POST                                                       \
-    __sync_fetch_and_add(&this->g->running, -1);                                   \
+    this->g->running.fetch_sub(1);                                   \
     DURATION_END(threadId, duration_all_ops);                                      \
     GSTATS_SET(threadId, time_thread_terminate,                                    \
                std::chrono::duration_cast<std::chrono::microseconds>(              \

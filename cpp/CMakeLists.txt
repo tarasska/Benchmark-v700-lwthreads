@@ -9,6 +9,38 @@ set(RECLAIM ".debra")
 
 option(ABT_SINGLE_POOL "Use one shared FIFO pool for all Argobots execution streams" OFF)
 option(BOOST_FIBERS_SHARED_WORK "Use one shared work queue for Boost fibers" OFF)
+set(FIBER_FC_SCHEDULER "native" CACHE STRING "Boost scheduler: native, control, age")
+set_property(CACHE FIBER_FC_SCHEDULER PROPERTY STRINGS native control age)
+set(FIBER_FC_BATCH_SIZE "32" CACHE STRING "Maximum actions per service-fiber batch")
+set(FIBER_FC_CHECK_EVERY "4" CACHE STRING "Check ready-fiber age after this many actions")
+set(FIBER_FC_READY_WAIT_NS "50000" CACHE STRING "Ready-fiber age that ends an adaptive batch (ns)")
+option(FIBER_FC_ADAPTIVE "Shorten batches when another local fiber has waited too long" OFF)
+set(BENCH_BACKGROUND_FIBERS "0" CACHE STRING "Independent CPU-work fibers (Boost only)")
+option(BUILD_FIBER_FC_TESTS "Build delegated FC correctness tests" OFF)
+
+if (NOT FIBER_FC_SCHEDULER MATCHES "^(native|control|age)$")
+    message(FATAL_ERROR "FIBER_FC_SCHEDULER must be native, control or age")
+endif ()
+if (NOT FIBER_FC_SCHEDULER STREQUAL "native" AND (NOT USE_BOOST_FIBERS OR BOOST_FIBERS_SHARED_WORK))
+    message(FATAL_ERROR "The FC scheduler requires Boost fibers with shared_work disabled")
+endif ()
+if (FIBER_FC_ADAPTIVE AND FIBER_FC_SCHEDULER STREQUAL "native")
+    message(FATAL_ERROR "Adaptive batches require the control or age scheduler")
+endif ()
+foreach (limit FIBER_FC_BATCH_SIZE FIBER_FC_CHECK_EVERY FIBER_FC_READY_WAIT_NS)
+    if (NOT "${${limit}}" MATCHES "^[1-9][0-9]*$" OR ${limit} GREATER 2147483647)
+        message(FATAL_ERROR "${limit} must be a positive integer <= 2147483647")
+    endif ()
+endforeach ()
+if (NOT BENCH_BACKGROUND_FIBERS MATCHES "^(0|[1-9][0-9]*)$" OR BENCH_BACKGROUND_FIBERS GREATER 8192)
+    message(FATAL_ERROR "BENCH_BACKGROUND_FIBERS must be an integer in [0,8192]")
+endif ()
+set(FIBER_FC_SCHEDULER_MODE 0)
+if (FIBER_FC_SCHEDULER STREQUAL "control")
+    set(FIBER_FC_SCHEDULER_MODE 1)
+elseif (FIBER_FC_SCHEDULER STREQUAL "age")
+    set(FIBER_FC_SCHEDULER_MODE 2)
+endif ()
 
 # Application-level cooperative scheduling: 0 disables external yielding.
 set(BENCH_YIELD_EVERY "0" CACHE STRING "Yield after K completed adapter operations per logical worker (0 disables)")
@@ -116,6 +148,9 @@ set(QUEUE_DS
     # michael_scott_queue_fc
     # michael_scott_queue_lf
 )
+if (USE_BOOST_FIBERS)
+    list(APPEND QUEUE_DS stack_fiber_fc queue_fiber_fc)
+endif ()
 
 add_definitions("-DMAX_THREADS_POW2=2048"
         "-DMAX_COROUTINES_POW2=8192"
@@ -130,7 +165,6 @@ add_definitions("-DMAX_THREADS_POW2=2048"
         "-Wno-volatile"
         #"-DUSE_COROUTINES"
         "-DBENCH_CORES=16"
-        #"-DWITH_PARALLEL_WORK"
 )
 
 set(CMAKE_CXX_FLAGS ${CMAKE_CXX_FLAGS_LIST})
@@ -222,6 +256,9 @@ foreach (DS ${QUEUE_DS})
         add_executable(${DS_RUN} ${SOURCE_EXE} common/nasl/boost_fibers/yield.cpp)
         target_link_libraries(${DS_RUN} PUBLIC nasl Boost::fiber Boost::fiber_numa)
         target_compile_definitions(${DS_RUN} PRIVATE USE_BOOST_FIBERS)
+        target_compile_definitions(${DS_RUN} PRIVATE
+            FIBER_FC_SCHEDULER_MODE=${FIBER_FC_SCHEDULER_MODE}
+            BENCH_BACKGROUND_FIBERS=${BENCH_BACKGROUND_FIBERS})
         if (BOOST_FIBERS_SHARED_WORK)
             target_compile_definitions(${DS_RUN} PRIVATE BOOST_FIBERS_SHARED_WORK)
         endif ()
@@ -253,4 +290,16 @@ foreach (DS ${QUEUE_DS})
 
     target_compile_definitions(${DS_RUN} PRIVATE USE_STACK_OPERATIONS USE_QUEUE_OPERATIONS
         BENCH_YIELD_EVERY=${BENCH_YIELD_EVERY})
+    if (DS STREQUAL "stack_fiber_fc" OR DS STREQUAL "queue_fiber_fc")
+        target_compile_definitions(${DS_RUN} PRIVATE USE_FIBER_FC
+            FIBER_FC_BATCH_SIZE=${FIBER_FC_BATCH_SIZE}
+            FIBER_FC_CHECK_EVERY=${FIBER_FC_CHECK_EVERY}
+            FIBER_FC_READY_WAIT_NS=${FIBER_FC_READY_WAIT_NS}
+            FIBER_FC_ADAPTIVE=$<BOOL:${FIBER_FC_ADAPTIVE}>)
+    endif ()
 endforeach ()
+
+if (BUILD_FIBER_FC_TESTS)
+    enable_testing()
+    add_subdirectory(common/fiber_fc/tests)
+endif ()

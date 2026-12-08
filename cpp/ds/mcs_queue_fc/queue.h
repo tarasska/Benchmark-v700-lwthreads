@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <atomic>
 #include <memory>
+#include <algorithm>
+#include <deque>
 
 #include <nasl/yield.hpp>
 
@@ -40,15 +42,15 @@ enum class FCStatus : int {
 
 template <typename K>
 struct alignas(CACHE_LINE_SIZE) fc_request {
-   volatile FCOperationType type;
-   volatile skey_t          key;
+   FCOperationType          type;
+   skey_t                   key;
 
-   volatile FCStatus        status;
+   std::atomic<FCStatus>     status;
    K*                       result_ptr;
-   volatile bool            result_valid;
+   bool                     result_valid;
 
    // -1 = not registered
-   volatile int             pos;
+   int                      pos;
 
 
    fc_request()
@@ -139,8 +141,7 @@ private:
 
     void handleRequest(int tid, fc_request<K>& req) {
         //std::cout << "Publish tid" << tid << std::endl;
-        req.status = FCStatus::PUSHED; // publication
-        atomic_thread_fence(memory_order_release);
+        req.status.store(FCStatus::PUSHED, memory_order_release); // publish payload
         //pub_array.addRequest(&req);
         while (true) {
             if (tryLock()) {
@@ -150,12 +151,12 @@ private:
                 return;
             } else {
                 //std::cout << "Waiting" << tid << std::endl;
-                while (req.status != FCStatus::FINISHED && combiner_lock.load(std::memory_order_acquire) != 0) {
+                while (req.status.load(memory_order_acquire) != FCStatus::FINISHED && combiner_lock.load(std::memory_order_acquire) != 0) {
                     nasl::core::yield();
                 }
 
                 //atomic_thread_fence(memory_order_acquire);
-                if (req.status == FCStatus::FINISHED) {
+                if (req.status.load(memory_order_acquire) == FCStatus::FINISHED) {
                     return;
                 }
             }
@@ -169,7 +170,7 @@ private:
             for (int i = 0; i < g_max_threads; i++) {
                 fc_request<K>& req = thread_slots[i];
 
-                if (req.status == FCStatus::PUSHED) {
+                if (req.status.load(memory_order_acquire) == FCStatus::PUSHED) {
                     ++ops;
                     
                     if (req.type == FCOperationType::ENQUEUE) {
@@ -199,8 +200,7 @@ private:
                         }
                     }
 
-                    atomic_thread_fence(memory_order_release);
-                    req.status = FCStatus::FINISHED;
+                    req.status.store(FCStatus::FINISHED, memory_order_release);
                 }
             }
 

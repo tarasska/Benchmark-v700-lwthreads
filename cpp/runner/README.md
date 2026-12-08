@@ -240,3 +240,140 @@ starting. It checks that all expected JSON files exist and contain the selected
 continues to the next K even if one period fails. A nonzero final exit code
 signals incomplete results. Other supported options include `--ds`,
 `--coroutines`, `--allocator` (name without `.so`) and `--projects-root`.
+
+## Delegated FC with Boost work-stealing
+
+`stack_fiber_fc` and `queue_fiber_fc` delegate operations to one service fiber per
+container. Clients park on Boost futures. The sequential storage is `vector` for
+the stack and `deque` for the queue, as in `treiber_stack_fc_opt` and `mcs_queue_fc`.
+The selected baselines now publish requests/results with acquire/release atomics;
+the stack also performs at least one combining pass with a single client.
+
+The reusable marker is `fiber_fc::Executor` in `common/fiber_fc/executor.hpp`:
+
+```cpp
+std::vector<int> values;
+fiber_fc::Executor marker; // declare after the resource, so it is destroyed first
+auto result = marker.submit([&] { values.push_back(42); return values.size(); });
+auto size = result.get();
+marker.invoke([&] { values.pop_back(); });
+marker.close(); // drains accepted actions; call before shutting down carriers
+```
+
+All access to a marked resource must go through its executor. Actions run FIFO in
+the order of publication under its queue mutex; simultaneous calls have no other
+defined order. Each marker has its own queue and service fiber. Captured references
+must outlive execution. Callable exceptions reach `get()`/`invoke()`. Futures can
+outlive the executor. `close()` is idempotent and rejects later submissions.
+An action must not wait for its own executor or create a cycle across executors;
+direct self-waits throw. Use short actions: cooperative scheduling cannot preempt
+an action, so a batch limit is not a hard deadline. There is no automatic method
+interception or global registry of resource addresses.
+
+CMake controls (Boost only; other schedulers retain their default):
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `FIBER_FC_SCHEDULER` | `native` | `native`: stock Boost work-stealing; `control`: instrumented FIFO work-stealing; `age`: same queues with inherited waiting-age priority |
+| `FIBER_FC_BATCH_SIZE` | `32` | Maximum actions before service-fiber yield |
+| `FIBER_FC_ADAPTIVE` | `OFF` | End a batch early if another locally ready fiber has waited too long; requires `control` or `age` |
+| `FIBER_FC_CHECK_EVERY` | `4` | Check scheduling pressure after this many actions |
+| `FIBER_FC_READY_WAIT_NS` | `50000` | Waiting-age threshold in nanoseconds |
+| `BENCH_BACKGROUND_FIBERS` | `0` | Independent fibers doing 1000 xorshift steps then yielding |
+| `BUILD_FIBER_FC_TESTS` | `OFF` | Build the executor/scheduler correctness tests |
+
+In age mode the service inherits the oldest pending action's publication time
+when yielding between batches. A waiting client carries the publication time
+through completion until `get()` returns. Metadata travels with the fiber during
+stealing. Priority is local: an idle carrier steals, but busy carriers do not find
+the globally oldest fiber. Main/dispatcher contexts are never stolen. Both custom
+modes use mutex-protected heaps and polling, so comparison with `native` is needed
+to quantify scheduler overhead. This prototype also allocates action/future state
+per operation; the queue contains only outstanding actions, not operation history.
+
+Only the test phase is summarized in JSON. `fiber_scheduler` contains ready-to-run
+mean/p95/p99 for clients, background and service fibers, plus successful steals.
+Native Boost does not expose these metrics; they are absent, not zero.
+`fiber_fc` contains publication-to-execution and completion-to-client-return
+mean/p95/p99, operation/batch counts, mean batch size and early batch endings.
+For asynchronous callers, completion-to-return includes any deliberate delay before
+`get()`. Histograms are not serialized. Scheduling/configuration parameters are
+saved alongside the measurements. Per-client throughput/Jain exclude service and
+background fibers. All Boost clients wait at a common start gate before the timer
+starts; background work also starts at that gate.
+
+Build and run a pilot (from any working directory; initialized benchmark submodules,
+NASL and Boost Fiber/NUMA are required as for the existing benchmark):
+
+```sh
+python3 cpp/runner/run_fiber_fc_experiment.py \
+  --nasl-root /path/to/nasl-tools --boost-root /path/to/boost \
+  --carriers 4 --clients 4 32 256 --time-ms 5000 --repeats 3 \
+  --batch-sizes 4 16 32 64 --background-fibers 1 \
+  --results-dir /path/to/new-results
+```
+
+This builds `native`, `control`, `age` and `adaptive` (age + adaptive batches) in
+separate directories. Use `--variants`, `--ds` and `--batch-sizes` to narrow a run.
+Repeat with `--background-fibers 0` in a new result directory for the unmixed load.
+`--yield-every` defaults to 100 for all variants; no allocator is preloaded.
+`--cmake-arg=-DNAME=value` adds dependency/build options. Each process has a
+`--timeout`; failed runs retain logs, are excluded from plotting and produce a
+nonzero exit code. Existing result roots are rejected to avoid mixing experiments.
+
+To place the 16 carriers on CPUs 16–31, pass `--carriers 16 --cpus 16-31`:
+
+```sh
+python3 cpp/runner/run_fiber_fc_experiment.py \
+  --nasl-root /path/to/nasl-tools --boost-root /path/to/boost \
+  --carriers 16 --cpus 16-31 --clients 1 16 64 256 1024 2048 \
+  --variants native control age adaptive --batch-sizes 4 16 32 64 \
+  --time-ms 5000 --repeats 3 --background-fibers 1 \
+  --results-dir /path/to/new-results
+```
+
+CPU selection is a runtime setting; changing it does not require recompilation.
+Lists and inclusive ranges can be mixed, for example `--cpus 16,18,20-23` for six
+carriers. Order is preserved: the first CPU hosts the main carrier. The main thread
+is pinned before benchmark-state initialization. Scheduler IDs stay contiguous
+regardless of CPU IDs. The default remains CPUs `0..carriers-1`. Duplicates,
+unavailable CPUs (including restrictions from `taskset`/cpusets), and a list whose
+length differs from `--carriers` are rejected before building/running experiments.
+This works for the native, control, age and adaptive variants.
+
+When running a Boost benchmark binary directly, the option is `-fiber-cpus 16-31`;
+the list must match the maximum carrier count across prefill, warmup and test.
+The actual mapping is saved as `fiber_scheduler.cpu_ids` in each result and as
+`cpus` in `experiment.json`. CPU binding does not set a NUMA memory policy. If
+explicit memory placement is needed, use `numactl --membind=<node>` when launching
+the runner, with a node matching the selected CPUs (check `lscpu -e=CPU,NODE`).
+
+Compare two variants using their `output` directories:
+
+```sh
+python3 cpp/runner/plot_compare.py \
+  --run "Control /path/to/new-results/control_batch32/output" \
+  --run "Adaptive /path/to/new-results/adaptive_batch32/output" \
+  --plot throughput background_ready_p99_ns latency_p99 mean_batch_size \
+  --ds stack_fiber_fc --cores 4 --output-dir /path/to/plots
+```
+
+The same fields work in `plot_sweep_v3.py --stat` and `plot_compare_strip.py --plot`.
+Groups `fiber_scheduler` and `fiber_fc` select all metrics in that JSON section;
+individual names include `client_ready_p99_ns`, `service_ready_p95_ns`,
+`publication_to_execution_mean_ns`, `completion_to_return_p99_ns`,
+`successful_steals` and `shortened_batches`.
+
+Portable correctness checks, independent of the full benchmark dependencies:
+
+```sh
+cmake -S cpp/common/fiber_fc/tests -B /tmp/fiber-fc-tests
+cmake --build /tmp/fiber-fc-tests
+ctest --test-dir /tmp/fiber-fc-tests --output-on-failure
+```
+
+These cover FIFO publication, stack/queue models and short-history linearizability,
+concurrent submissions and close, early/late completion, exceptions, independent
+markers, preserved age, and one/four carriers for all three schedulers. Performance
+improvement remains an experimental question; compare adaptive batches with the
+best fixed batch sizes, not only with one fixed default.

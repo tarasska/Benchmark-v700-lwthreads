@@ -39,8 +39,22 @@ LATENCY_LABELS = {"mean": "Средняя задержка", "p95": "95-й пе�
 LATENCY_OPERATIONS = ["all", "insert", "remove", "get", "contains", "range_query", "push", "pop"]
 PROGRESS_FIELDS = ["zero_progress_percent", "jain_fairness", "zero_progress_workers", "worker_count"]
 LATENCY_FIELDS = [f"latency_{op}_{stat}_ns" for op in LATENCY_OPERATIONS for stat in ("mean", "p95", "p99")]
-EXTRA_FIELDS = PROGRESS_FIELDS + LATENCY_FIELDS
-EXTRA_STATS = ["latency", "latency_mean", "latency_p95", "latency_p99"] + PROGRESS_FIELDS
+FIBER_HISTOGRAMS = {
+    "client_ready": ("fiber_scheduler", "Ожидание готового клиента"),
+    "background_ready": ("fiber_scheduler", "Ожидание готового фонового потока"),
+    "service_ready": ("fiber_scheduler", "Ожидание готового служебного потока"),
+    "publication_to_execution": ("fiber_fc", "От публикации до исполнения действия"),
+    "completion_to_return": ("fiber_fc", "От завершения действия до возврата клиенту"),
+}
+FIBER_SCALARS = {
+    "mean_batch_size": ("fiber_fc", "Средний размер пакета, операций"),
+    "shortened_batches": ("fiber_fc", "Число досрочно завершённых пакетов"),
+    "successful_steals": ("fiber_scheduler", "Число успешных краж потоков"),
+}
+FIBER_FIELDS = [f"{name}_{stat}_ns" for name in FIBER_HISTOGRAMS for stat in ("mean", "p95", "p99")] + list(FIBER_SCALARS)
+EXTRA_FIELDS = PROGRESS_FIELDS + LATENCY_FIELDS + FIBER_FIELDS
+EXTRA_STATS = (["latency", "latency_mean", "latency_p95", "latency_p99"] + PROGRESS_FIELDS
+               + ["fiber_scheduler", "fiber_fc"] + FIBER_FIELDS)
 PALETTE = ["#4C8EDA", "#E06C4B", "#3BAA72", "#9B6DD4", "#E0B84B", "#4BC7CE", "#D45E8A", "#7A7A7A"]
 MARKERS = ["o", "s", "^", "D", "v", "P", "X", "*"]
 DS_STYLES = {}
@@ -120,6 +134,12 @@ def enrich_metrics(data):
         summary = latency.get(op) or {}
         for stat in ("mean", "p95", "p99"):
             data[f"latency_{op}_{stat}_ns"] = finite_number(summary.get(stat))
+    for name, (section, _) in FIBER_HISTOGRAMS.items():
+        summary = (data.get(section) or {}).get(name + "_ns") or {}
+        for stat in ("mean", "p95", "p99"):
+            data[f"{name}_{stat}_ns"] = finite_number(summary.get(stat))
+    for name, (section, _) in FIBER_SCALARS.items():
+        data[name] = finite_number((data.get(section) or {}).get(name))
 
     # Old JSON can be reconstructed only when its full worker count is known.
     # Never infer that count from a GSTATS array with trimmed trailing zeros.
@@ -185,6 +205,14 @@ def selected_metric_fields(stats, operations):
         if "latency" in stats or f"latency_{stat}" in stats:
             fields.extend((f"latency_{op}_{stat}_ns", f"{LATENCY_LABELS[stat]} ({OPERATION_LABELS[op]}), нс")
                           for op in operations)
+    for name, (section, label) in FIBER_HISTOGRAMS.items():
+        for stat in ("mean", "p95", "p99"):
+            field = f"{name}_{stat}_ns"
+            if field in stats or section in stats:
+                fields.append((field, f"{label} ({stat}), нс"))
+    for name, (section, label) in FIBER_SCALARS.items():
+        if name in stats or section in stats:
+            fields.append((name, label))
     return fields
 
 

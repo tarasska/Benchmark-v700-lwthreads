@@ -22,6 +22,11 @@ typedef int64_t test_type;
 // #endif
 
 #include <chrono>
+#include <atomic>
+#ifdef USE_BOOST_FIBERS
+#include <boost/fiber/condition_variable.hpp>
+#include <mutex>
+#endif
 #include "workloads/bench_parameters.h"
 #include "adapter.h"
 #include "globals_t.h"
@@ -60,14 +65,33 @@ struct globals_t {
     Random64 rngs[MAX_COROUTINES_POW2];  // create per-thread random number generators (padded to avoid
                                       // false sharing)
                                       //    PAD; // not needed because of padding at the end of rngs
-    volatile bool start;
+    std::atomic<bool> start;
     PAD;
     volatile bool done;
     PAD;
-    volatile int running;  // number of threads that are running
+    std::atomic<int> running;  // number of threads that are running
     PAD;
     volatile bool debug_print;
     PAD;
+#ifdef USE_BOOST_FIBERS
+    std::mutex start_mutex;
+    boost::fibers::condition_variable_any start_cv;
+    void wait_for_start() {
+        std::unique_lock<std::mutex> lock(start_mutex);
+        start_cv.wait(lock, [this] { return start.load(); });
+    }
+    void release_start() {
+        {
+            std::lock_guard<std::mutex> lock(start_mutex);
+            start = true;
+        }
+        start_cv.notify_all();
+    }
+#else
+    void wait_for_start() {
+        while (!start.load()) { SOFTWARE_BARRIER; }
+    }
+#endif
 
     globals_t(workload::BenchParameters* bench_parameters)
         : NO_VALUE(NULL),

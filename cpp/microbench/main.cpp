@@ -216,6 +216,20 @@ volatile uint64_t g_coro_work_iterations = 0;
 #include <boost/fiber/all.hpp>
 #include <boost/fiber/algo/shared_work.hpp>
 #include <boost/fiber/numa/all.hpp>
+#include "fiber_cpu_affinity.h"
+#include "fiber_fc/work_stealing.hpp"
+#include "fiber_fc/metrics_json.hpp"
+#ifdef USE_FIBER_FC
+#include "fiber_fc/executor.hpp"
+#endif
+
+std::shared_ptr<fiber_fc::SchedulerGroup> fiber_scheduler_group;
+std::string fiber_cpu_specification;
+std::vector<uint32_t> fiber_cpu_ids;
+fiber_fc::SchedulerStats test_scheduler_stats;
+#ifdef USE_FIBER_FC
+fiber_fc::ExecutorStats test_executor_stats;
+#endif
 #endif
 
 #include <vector>
@@ -271,6 +285,7 @@ void execute(globals_t* g, Parameters* parameters) {
     std::cout << "MAX_THREADS=" << g_max_threads << std::endl;
     ////////////////////////////////////
 
+#ifndef USE_BOOST_FIBERS
     SOFTWARE_BARRIER;
     g->startTime = std::chrono::high_resolution_clock::now();
     g->startClockTicks = get_server_clock();
@@ -279,71 +294,75 @@ void execute(globals_t* g, Parameters* parameters) {
 #ifdef MEASURE_TIMELINE_STATS
     ___timeline_use = 1;
 #endif
+#endif
 
 #ifdef USE_BOOST_FIBERS
     std::cout << "BOOST_FIBERS WILL BE USED...\n";
 
-    parameters->stopCondition->start(parameters->get_num_threads());
-    g->start = true;
-    __sync_synchronize();
-    SOFTWARE_BARRIER;
-
-    if (num_os_threads <= 1) {
-        // SINGLE OS THREAD
-        std::cout << "initing fibers (single-thread mode)...\n";
-        std::vector<boost::fibers::fiber> fibers(parameters->get_num_threads());
-        for (int i = 0; i < parameters->get_num_threads(); ++i) {
-            fibers[i] = boost::fibers::fiber(&ThreadLoop::run, thread_loops[i]);
-        }
-        std::cout << "done initiating...\n";
-        for (int i = 0; i < parameters->get_num_threads(); ++i) {
-            fibers[i].join();
-        }
-        std::cout << "finished (single-thread mode)\n";
-    } else {
-        // MULTI OS THREAD
-        std::cout << "initing " << num_os_threads << " OS threads × "
-                 << fibers_per_thread << " fibers each...\n";
-
-        std::atomic<uint64_t> total_sum = 0;
-        std::atomic<uint64_t> total_work_iters = 0;
-        std::atomic<bool> stop(false);
-        auto work_loop = [&]() {
-            while (!stop.load()) {
-                uint64_t limit = (total_sum.load() % 5) * 1000;
-                uint64_t sum = 0;
-                for (uint64_t i = 0; i < limit; ++i) {
-                    sum += i;
+    std::atomic<bool> stop_background{false};
+    std::atomic<size_t> background_ready{0};
+    std::vector<uint64_t> background_iterations(BENCH_BACKGROUND_FIBERS, 0);
+    std::vector<uint64_t> background_checksums(BENCH_BACKGROUND_FIBERS, 0);
+    std::vector<boost::fibers::fiber> background;
+    for (size_t i = 0; i < BENCH_BACKGROUND_FIBERS; ++i) {
+        background.emplace_back([&, i] {
+            fiber_fc::set_role(fiber_fc::Role::Background);
+            background_ready.fetch_add(1);
+            g->wait_for_start();
+            uint64_t state = i + 1;
+            while (!stop_background.load(std::memory_order_relaxed)) {
+                // Fixed nonzero work, independent of previous aggregate results.
+                for (size_t j = 0; j < 1000; ++j) {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
                 }
-                total_sum.fetch_add(sum);
-                total_work_iters.fetch_add(1);
+                ++background_iterations[i];
                 boost::this_fiber::yield();
             }
-        };
-#ifdef WITH_PARALLEL_WORK
-        std::cout << "Init parallel work fibers..." << std::endl;
-        std::vector<boost::fibers::fiber> work_fibers(parameters->get_num_threads());
-        for (int i = 0; i < parameters->get_num_threads(); ++i) {
-            work_fibers[i] = boost::fibers::fiber(work_loop);
-        }
-#endif        
-        std::vector<boost::fibers::fiber> fibers(parameters->get_num_threads());
-        for (int i = 0; i < parameters->get_num_threads(); ++i) {
-            fibers[i] = boost::fibers::fiber(&ThreadLoop::run, thread_loops[i]);
-        }
-        std::cout << "done initiating...\n";
-        for (int i = 0; i < parameters->get_num_threads(); ++i) {
-            fibers[i].join();
-        }
-        stop.store(true);
-#ifdef WITH_PARALLEL_WORK        
-        for (int i = 0; i < parameters->get_num_threads(); ++i) {
-            work_fibers[i].join();
-        }
-#endif
-        g_coro_work_iterations = total_work_iters.load();
-        std::cout << "finished (multi-thread mode)\n";
+            background_checksums[i] = state;
+        });
     }
+    std::vector<boost::fibers::fiber> fibers;
+    fibers.reserve(total_fibers);
+    for (int i = 0; i < total_fibers; ++i) {
+        fibers.emplace_back([&, i] {
+            fiber_fc::set_role(fiber_fc::Role::Client);
+            thread_loops[i]->run();
+        });
+    }
+    while (g->running.load() < total_fibers || background_ready.load() < BENCH_BACKGROUND_FIBERS)
+        boost::this_fiber::yield();
+
+    const bool test_phase = parameters == g->benchParameters->test;
+    if (test_phase && fiber_scheduler_group) fiber_scheduler_group->begin_measurement();
+#ifdef USE_FIBER_FC
+    if (test_phase) g->dsAdapter->begin_measurement();
+#endif
+    // Initialization and fiber creation are outside the measured interval.
+    g->startTime = std::chrono::high_resolution_clock::now();
+    g->startClockTicks = get_server_clock();
+    printUptimeStampForPERF("START");
+#ifdef MEASURE_TIMELINE_STATS
+    ___timeline_use = 1;
+#endif
+    parameters->stopCondition->start(total_fibers);
+    g->release_start();
+    for (auto& fiber : fibers) fiber.join();
+    stop_background.store(true, std::memory_order_relaxed);
+    for (auto& fiber : background) fiber.join();
+    g_coro_work_iterations = 0;
+    uint64_t background_checksum = 0;
+    for (size_t i = 0; i < background.size(); ++i) {
+        g_coro_work_iterations += background_iterations[i];
+        background_checksum ^= background_checksums[i];
+    }
+    std::cout << "background_checksum=" << background_checksum << std::endl;
+    if (test_phase && fiber_scheduler_group) test_scheduler_stats = fiber_scheduler_group->end_measurement();
+#ifdef USE_FIBER_FC
+    if (test_phase) test_executor_stats = g->dsAdapter->end_measurement();
+#endif
+
 #endif
 
 #ifdef USE_ARGOBOTS
@@ -476,7 +495,7 @@ void execute(globals_t* g, Parameters* parameters) {
 
 #ifdef USE_BOOST_FIBERS
 static std::vector<std::thread> workers;
-static volatile bool keep_alive = true;
+static bool keep_alive = true;
 static std::mutex mtx_count{};
 static boost::fibers::condition_variable_any worker_terminate_cv{};
 typedef std::unique_lock<std::mutex> lock_type;
@@ -493,18 +512,20 @@ void await_termintation() {
     worker_terminate_cv.wait(lk, [](){ return !keep_alive; });
 }
 
-void configure_fiber_scheduler([[maybe_unused]] std::uint32_t thread_cnt) {
-#if defined(BOOST_FIBERS_SHARED_WORK)
+void configure_fiber_scheduler([[maybe_unused]] std::uint32_t thread_cnt, [[maybe_unused]] size_t worker_id) {
+#if FIBER_FC_SCHEDULER_MODE != 0
+    boost::fibers::use_scheduling_algorithm<fiber_fc::WorkStealing>(fiber_scheduler_group, worker_id);
+#elif defined(BOOST_FIBERS_SHARED_WORK)
     boost::fibers::use_scheduling_algorithm<boost::fibers::algo::shared_work>();
 #else
     boost::fibers::use_scheduling_algorithm< boost::fibers::algo::work_stealing >(thread_cnt);
 #endif
 }
 
-void init_fiber_worker(std::uint32_t thread_cnt, std::uint32_t cpu_id) {
+void init_fiber_worker(std::uint32_t thread_cnt, size_t worker_id, std::uint32_t cpu_id) {
     print_thread();
     boost::fibers::numa::pin_thread(cpu_id);
-    configure_fiber_scheduler(thread_cnt);
+    configure_fiber_scheduler(thread_cnt, worker_id);
     await_termintation();
 }
 
@@ -520,16 +541,19 @@ void init_numa_work_stealing_thread(
 }
 
 void construct_fiber_workers(size_t fiber_workers_cnt) {
+#if FIBER_FC_SCHEDULER_MODE != 0
+    fiber_scheduler_group = std::make_shared<fiber_fc::SchedulerGroup>(fiber_workers_cnt, FIBER_FC_SCHEDULER_MODE == 2);
+#endif
 #if defined(BOOST_FIBERS_SHARED_WORK)
     std::cout << "SHARED WORK SCHED WITH WORKERS=" << fiber_workers_cnt << std::endl;
 #else
     std::cout << "WORK STEALING SCHED WITH WORKERS=" << fiber_workers_cnt << std::endl;
 #endif
-    boost::fibers::numa::pin_thread(0);
+    std::cout << "FIBER_CPUS=" << nlohmann::json(fiber_cpu_ids).dump() << std::endl;
     for (size_t i = 1; i < fiber_workers_cnt; ++i) {
-        workers.emplace_back(init_fiber_worker, fiber_workers_cnt, i);
+        workers.emplace_back(init_fiber_worker, fiber_workers_cnt, i, fiber_cpu_ids[i]);
     }
-    configure_fiber_scheduler(fiber_workers_cnt);
+    configure_fiber_scheduler(fiber_workers_cnt, 0);
 }
 
 void construct_numa_work_stealing_workers() {
@@ -556,7 +580,10 @@ void construct_numa_work_stealing_workers() {
 
 
 void destruct_workers() {
-    keep_alive = false;
+    {
+        lock_type lk(mtx_count);
+        keep_alive = false;
+    }
     worker_terminate_cv.notify_all();
     for (auto& t : workers) {
         t.join();
@@ -570,7 +597,7 @@ void run(globals_t* g) {
     using namespace std::chrono;
     papi_init_program(total_threads);
 
-    int max_os_threads = max({
+    int max_os_threads = std::max({
         g->benchParameters->prefill->get_num_os_threads(),
         g->benchParameters->warmUp->get_num_os_threads(),
         g->benchParameters->test->get_num_os_threads()
@@ -936,6 +963,17 @@ int main(int argc, char** argv) {
         if (strcmp(args.get_current(), "-json-file") == 0) {
             delete bench_parameters;
             bench_parameters = parse_json_file<BenchParameters>(args.get_next());
+        } else if (strcmp(args.get_current(), "-fiber-cpus") == 0) {
+#ifdef USE_BOOST_FIBERS
+            if (args.pointer + 1 >= args.length || !*args.args[args.pointer + 1]) {
+                std::cerr << "-fiber-cpus requires a CPU list, e.g. 16-31" << std::endl;
+                return 2;
+            }
+            fiber_cpu_specification = args.get_next();
+#else
+            std::cerr << "-fiber-cpus is only supported by the Boost Fiber build" << std::endl;
+            return 2;
+#endif
         } else if (strcmp(args.get_current(), "-result-file") == 0) {
             result_statistic_to_file = true;
             result_statistic_file_name = args.get_next();
@@ -977,6 +1015,21 @@ int main(int argc, char** argv) {
             std::cerr << "WARNING: The \'-prefill\' argument was already specified. Ignoring...\n";
         }
     }
+
+#ifdef USE_BOOST_FIBERS
+    try {
+        const auto carriers = std::max({bench_parameters->prefill->get_num_os_threads(),
+            bench_parameters->warmUp->get_num_os_threads(), bench_parameters->test->get_num_os_threads()});
+        fiber_cpu_ids = fiber_affinity::select_cpus(fiber_cpu_specification, carriers,
+                                                   fiber_affinity::allowed_cpus());
+        // Pin before allocating benchmark state, then let each carrier select
+        // its own CPU. Scheduler IDs remain dense: 0 .. carriers-1.
+        boost::fibers::numa::pin_thread(fiber_cpu_ids.front());
+    } catch (const std::exception& error) {
+        std::cerr << "Invalid Boost Fiber CPU binding: " << error.what() << std::endl;
+        return 2;
+    }
+#endif
 
     // print used args
     PRINTS(DS_TYPENAME)
@@ -1042,12 +1095,36 @@ int main(int argc, char** argv) {
     std::cout << std::endl;
 
     run(g);
+#ifdef USE_FIBER_FC
+    g->dsAdapter->shutdown(); // also when print_output skips deleting a large DS
+#endif
     print_output(g, detail_stats);
 
     if (result_statistic_to_file) {
         nlohmann::json json;
         GSTATS_JSON(json);
         json["bench_yield_every"] = BENCH_YIELD_EVERY;
+#ifdef USE_BOOST_FIBERS
+        auto& scheduler = json["fiber_scheduler"];
+        if (fiber_scheduler_group) scheduler = fiber_fc::scheduler_json(test_scheduler_stats);
+#if defined(BOOST_FIBERS_SHARED_WORK)
+        scheduler["mode"] = "shared_work";
+#else
+        scheduler["mode"] = FIBER_FC_SCHEDULER_MODE == 0 ? "native" :
+            (FIBER_FC_SCHEDULER_MODE == 1 ? "control" : "age");
+#endif
+        scheduler["carriers"] = workers.size() + 1;
+        scheduler["cpu_ids"] = fiber_cpu_ids;
+        scheduler["background_fibers"] = BENCH_BACKGROUND_FIBERS;
+#ifdef USE_FIBER_FC
+        auto& fc = json["fiber_fc"];
+        fc = fiber_fc::executor_json(test_executor_stats);
+        fc["max_batch_size"] = FIBER_FC_BATCH_SIZE;
+        fc["check_every"] = FIBER_FC_CHECK_EVERY;
+        fc["ready_wait_ns"] = FIBER_FC_READY_WAIT_NS;
+        fc["adaptive"] = FIBER_FC_ADAPTIVE != 0;
+#endif
+#endif
         // Reuse completed-operation counters; no extra instrumentation or yields.
         std::vector<uint64_t> operations;
         if (json.contains("sum_num_operations_by_thread"))

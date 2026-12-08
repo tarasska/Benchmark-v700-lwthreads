@@ -6,6 +6,8 @@ Treiber Stack with FC
 #include <cstdint>
 #include <atomic>
 #include <memory>
+#include <algorithm>
+#include <vector>
 
 #include <nasl/yield.hpp>
 
@@ -42,12 +44,12 @@ enum class FCStatus : int {
 
 template <typename K>
 struct alignas(CACHE_LINE_SIZE) fc_request {
-   volatile FCOperationType type;
-   volatile skey_t          key;
-   volatile FCStatus        status;
+   FCOperationType          type;
+   skey_t                   key;
+   std::atomic<FCStatus>     status;
    K*                       result_ptr;
-   volatile bool            result_valid;
-   volatile int             pos;
+   bool                     result_valid;
+   int                      pos;
 
 
    fc_request()
@@ -138,8 +140,7 @@ private:
 
     void handleRequest(int tid, fc_request<K>& req) {
         //std::cout << "Publish tid" << tid << std::endl;
-        req.status = FCStatus::PUSHED; // publication
-        atomic_thread_fence(memory_order_release);
+        req.status.store(FCStatus::PUSHED, memory_order_release); // publish payload
         //pub_array.addRequest(&req);
         while (true) {
             if (tryLock()) {
@@ -150,14 +151,14 @@ private:
             } else {
                 //std::cout << "Waiting" << tid << std::endl;
                 bool should_yield = g_max_threads > BENCH_CORES;
-                while (req.status != FCStatus::FINISHED && combiner_lock.load(std::memory_order_acquire) != 0) {
+                while (req.status.load(memory_order_acquire) != FCStatus::FINISHED && combiner_lock.load(std::memory_order_acquire) != 0) {
                     if (should_yield) {
                         nasl::core::yield();
                     }
                 }
 
                 //atomic_thread_fence(memory_order_acquire);
-                if (req.status == FCStatus::FINISHED) {
+                if (req.status.load(memory_order_acquire) == FCStatus::FINISHED) {
                     return;
                 }
             }
@@ -166,13 +167,13 @@ private:
 
     void combine() {
         //std::cout << "Combine to " << g_max_threads << std::endl;
-        int iters = (g_max_threads > 16) ? 16 : (g_max_threads / 2);
+        int iters = (g_max_threads > 16) ? 16 : std::max(1, g_max_threads / 2);
         for (int t = 0; t < iters; ++t) {
             int ops = 0;
             for (int i = 0; i < g_max_threads; i++) {
                 fc_request<K>& req = thread_slots[i];
 
-                if (req.status == FCStatus::PUSHED) {
+                if (req.status.load(memory_order_acquire) == FCStatus::PUSHED) {
                     ++ops;
                     
                     if (req.type == FCOperationType::PUSH) {
@@ -202,8 +203,7 @@ private:
                         }
                     }
 
-                    atomic_thread_fence(memory_order_release);
-                    req.status = FCStatus::FINISHED;
+                    req.status.store(FCStatus::FINISHED, memory_order_release);
                 }
             }
 
