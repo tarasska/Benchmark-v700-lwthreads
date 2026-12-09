@@ -198,6 +198,37 @@ void age_order(bool age_mode) {
     if (age_mode) assert(order[0] == 1);
 }
 
+void ready_age_excludes_donation() {
+    boost::fibers::promise<void> start;
+    auto gate = start.get_future().share();
+    bool waiting = false;
+    boost::fibers::fiber old([&] {
+        InheritAge age(now_ns() - 60000000000ULL);
+        waiting = true;
+        gate.wait();
+    });
+    while (!waiting) boost::this_fiber::yield();
+    start.set_value();
+    // This fiber became ready just now, although its donated request age is a
+    // minute. The feedback must not use that donation as ready-queue delay.
+    assert(oldest_local_wait_ns() < 1000000000ULL);
+    old.join();
+}
+
+void pinning_contract() {
+    boost::fibers::fiber service([] {
+        auto* p = current_properties();
+        p->keep_local = true;
+        const auto carrier = std::this_thread::get_id();
+        for (int i = 0; i < 1000; ++i) {
+            boost::this_fiber::yield();
+            assert(std::this_thread::get_id() == carrier);
+        }
+        p->keep_local = false;
+    });
+    service.join();
+}
+
 int main(int argc, char** argv) {
     assert(argc == 3);
     const size_t carriers = std::stoul(argv[1]);
@@ -223,7 +254,9 @@ int main(int argc, char** argv) {
     histories<true>();
     concurrent_close();
     if (mode != "native" && carriers == 1) age_order(mode == "age");
+    if (mode != "native" && carriers == 1) ready_age_excludes_donation();
     if (mode != "native") {
+        pinning_contract();
         std::vector<boost::fibers::fiber> fibers;
         for (int i = 0; i < 32; ++i) fibers.emplace_back([] {
             set_role(Role::Client);

@@ -6,7 +6,6 @@
 #include <barrier>
 #include <chrono>
 #include <cstdint>
-#include <deque>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -23,12 +22,16 @@ inline uint64_t now_ns() noexcept {
 enum class Role { Other, Client, Service, Background };
 class WorkStealing;
 
-// Only the running fiber changes these fields. A queued fiber's key is immutable.
-// The properties move with the context, including across a steal.
+// The running fiber changes role, donation and locality. The scheduler protects
+// ready-list bookkeeping with the queue mutex; a queued fiber's key is immutable.
+// Properties move with the context, including across a steal.
 struct Properties : boost::fibers::fiber_properties {
     Role role = Role::Other;
     uint64_t inherited_since = 0;
     WorkStealing* owner = nullptr;
+    bool keep_local = false;
+    uint64_t ready_since = 0;
+    Properties *ready_previous = nullptr, *ready_next = nullptr;
     explicit Properties(boost::fibers::context* ctx) : fiber_properties(ctx) {}
 };
 
@@ -78,9 +81,28 @@ struct Later {
 struct ReadyQueue {
     mutable std::mutex mutex;
     std::vector<ReadyEntry> movable;
-    std::deque<ReadyEntry> pinned;
+    std::vector<ReadyEntry> pinned;
     uint64_t sequence = 0;
     SchedulerStats stats;
+    Properties *ready_first = nullptr, *ready_last = nullptr;
+
+    // A separate FIFO measures actual ready time, independently of age priority.
+    // The FIFO and both priority heaps are protected by mutex.
+    void link_ready(Properties& p, uint64_t since) {
+        p.ready_since = since;
+        p.ready_previous = ready_last;
+        p.ready_next = nullptr;
+        if (ready_last) ready_last->ready_next = &p;
+        else ready_first = &p;
+        ready_last = &p;
+    }
+    void unlink_ready(Properties& p) {
+        if (p.ready_previous) p.ready_previous->ready_next = p.ready_next;
+        else ready_first = p.ready_next;
+        if (p.ready_next) p.ready_next->ready_previous = p.ready_previous;
+        else ready_last = p.ready_previous;
+        p.ready_previous = p.ready_next = nullptr;
+    }
 };
 
 // The queues outlive individual schedulers: shutdown cannot leave a dangling
@@ -88,10 +110,12 @@ struct ReadyQueue {
 struct SchedulerGroup {
     std::vector<std::unique_ptr<ReadyQueue>> queues;
     const bool age_aware;
+    const bool detailed_stats;
     std::atomic<uint64_t> measurement_start{0};
     std::barrier<> registration;
 
-    SchedulerGroup(size_t carriers, bool age) : age_aware(age), registration(carriers) {
+    SchedulerGroup(size_t carriers, bool age, bool detailed = true)
+        : age_aware(age), detailed_stats(detailed), registration(carriers) {
         if (!carriers) throw std::invalid_argument("at least one carrier is required");
         for (size_t i = 0; i < carriers; ++i) queues.emplace_back(new ReadyQueue);
     }
@@ -128,7 +152,8 @@ class WorkStealing : public boost::fibers::algo::algorithm_with_properties<Prope
         if (!steal && !q.pinned.empty() &&
             (q.movable.empty() || q.pinned.front().key <= q.movable.front().key)) {
             entry = q.pinned.front();
-            q.pinned.pop_front();
+            std::pop_heap(q.pinned.begin(), q.pinned.end(), Later{});
+            q.pinned.pop_back();
         } else if (!q.movable.empty()) {
             std::pop_heap(q.movable.begin(), q.movable.end(), Later{});
             entry = q.movable.back();
@@ -137,12 +162,15 @@ class WorkStealing : public boost::fibers::algo::algorithm_with_properties<Prope
             return nullptr;
         }
         auto& props = properties(entry.context);
+        q.unlink_ready(props);
         const auto start = group_->measurement_start.load();
         if (start && entry.ready_since >= start) {
-            const auto wait = now_ns() - entry.ready_since;
-            if (props.role == Role::Client) q.stats.client_ready.record(wait);
-            if (props.role == Role::Background) q.stats.background_ready.record(wait);
-            if (props.role == Role::Service) q.stats.service_ready.record(wait);
+            if (group_->detailed_stats) {
+                const auto wait = now_ns() - entry.ready_since;
+                if (props.role == Role::Client) q.stats.client_ready.record(wait);
+                if (props.role == Role::Background) q.stats.background_ready.record(wait);
+                if (props.role == Role::Service) q.stats.service_ready.record(wait);
+            }
             if (steal) ++q.stats.steals;
         }
         props.owner = this;
@@ -158,15 +186,21 @@ public:
     }
 
     void awakened(boost::fibers::context* ctx, Properties& props) noexcept override {
-        const auto now = now_ns();
         const bool pinned = ctx->is_context(boost::fibers::type::pinned_context);
         if (!pinned) ctx->detach();
         auto& q = *group_->queues[id_];
         std::lock_guard<std::mutex> lock(q.mutex);
+        const auto now = now_ns();
         const auto key = group_->age_aware && !pinned && props.inherited_since
             ? std::min(now, props.inherited_since) : now;
         ReadyEntry entry{ctx, now, key, q.sequence++};
-        if (pinned) q.pinned.push_back(entry);
+        q.link_ready(props, now);
+        if (pinned || props.keep_local) {
+            // Reuse capacity when a local service repeatedly yields. Its donated
+            // priority can be older than that of already queued pinned contexts.
+            q.pinned.push_back(entry);
+            std::push_heap(q.pinned.begin(), q.pinned.end(), Later{});
+        }
         else {
             q.movable.push_back(entry);
             std::push_heap(q.movable.begin(), q.movable.end(), Later{});
@@ -200,7 +234,7 @@ public:
     uint64_t oldest_local_wait_ns() const noexcept {
         auto& q = *group_->queues[id_];
         std::lock_guard<std::mutex> lock(q.mutex);
-        return q.movable.empty() ? 0 : now_ns() - q.movable.front().key;
+        return q.ready_first ? now_ns() - q.ready_first->ready_since : 0;
     }
 };
 

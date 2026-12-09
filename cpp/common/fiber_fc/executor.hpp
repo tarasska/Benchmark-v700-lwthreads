@@ -1,6 +1,7 @@
 #pragma once
 
 #include "work_stealing.hpp"
+#include <deque>
 #include <exception>
 #include <functional>
 #include <type_traits>
@@ -13,6 +14,8 @@ struct BatchPolicy {
     size_t check_every = 4;
     uint64_t ready_wait_ns = 50000;
     bool adaptive = false;
+    bool detailed_stats = true;
+    bool pin_service = false;
 };
 
 struct ExecutorStats {
@@ -25,6 +28,7 @@ struct SharedExecutorStats {
     std::mutex mutex;
     ExecutorStats values;
     std::atomic<uint64_t> epoch{0};
+    bool detailed = true;
 };
 
 struct ExecutorIdentity {};
@@ -69,6 +73,7 @@ public:
             ActionTiming& timing;
             ~RecordReturn() {
                 auto& stats = *timing.stats;
+                if (!stats.detailed) return;
                 std::lock_guard<std::mutex> lock(stats.mutex);
                 if (timing.epoch && timing.epoch == stats.epoch.load())
                     stats.values.completion_to_return.record(now_ns() - timing.completed);
@@ -100,15 +105,15 @@ class Executor {
             try {
                 if constexpr (std::is_void_v<R>) {
                     std::invoke(function);
-                    this->timing->completed = now_ns();
+                    if (this->timing->stats->detailed) this->timing->completed = now_ns();
                     promise.set_value();
                 } else {
                     decltype(auto) value = std::invoke(function);
-                    this->timing->completed = now_ns();
+                    if (this->timing->stats->detailed) this->timing->completed = now_ns();
                     promise.set_value(std::forward<decltype(value)>(value));
                 }
             } catch (...) {
-                this->timing->completed = now_ns();
+                if (this->timing->stats->detailed) this->timing->completed = now_ns();
                 promise.set_exception(std::current_exception());
             }
         }
@@ -154,7 +159,8 @@ class Executor {
                 {
                     std::lock_guard<std::mutex> lock(stats_->mutex);
                     if (batch_epoch && batch_epoch == stats_->epoch.load()) {
-                        stats_->values.publication_to_execution.record(now_ns() - action->timing->published);
+                        if (policy_.detailed_stats)
+                            stats_->values.publication_to_execution.record(now_ns() - action->timing->published);
                         ++stats_->values.operations;
                     }
                 }
@@ -199,6 +205,8 @@ public:
     explicit Executor(BatchPolicy policy = {}) : policy_(policy) {
         if (!policy_.max_operations || !policy_.check_every || !policy_.ready_wait_ns)
             throw std::invalid_argument("batch limits must be positive");
+        if (policy_.pin_service) throw std::invalid_argument("service pinning requires the mailbox executor");
+        stats_->detailed = policy_.detailed_stats;
         service_ = boost::fibers::fiber([this] { serve(); });
     }
     Executor(const Executor&) = delete;

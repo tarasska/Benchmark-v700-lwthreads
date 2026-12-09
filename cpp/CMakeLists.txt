@@ -11,6 +11,10 @@ option(ABT_SINGLE_POOL "Use one shared FIFO pool for all Argobots execution stre
 option(BOOST_FIBERS_SHARED_WORK "Use one shared work queue for Boost fibers" OFF)
 set(FIBER_FC_SCHEDULER "native" CACHE STRING "Boost scheduler: native, control, age")
 set_property(CACHE FIBER_FC_SCHEDULER PROPERTY STRINGS native control age)
+set(FIBER_FC_EXECUTOR "promise" CACHE STRING "Delegation transport: promise or mailbox")
+set_property(CACHE FIBER_FC_EXECUTOR PROPERTY STRINGS promise mailbox)
+option(FIBER_FC_PIN_SERVICE "Keep a busy mailbox service fiber on its current carrier" OFF)
+option(FIBER_FC_DETAILED_STATS "Measure executor and scheduler latency histograms" ON)
 set(FIBER_FC_BATCH_SIZE "32" CACHE STRING "Maximum actions per service-fiber batch")
 set(FIBER_FC_CHECK_EVERY "4" CACHE STRING "Check ready-fiber age after this many actions")
 set(FIBER_FC_READY_WAIT_NS "50000" CACHE STRING "Ready-fiber age that ends an adaptive batch (ns)")
@@ -26,6 +30,12 @@ if (NOT FIBER_FC_SCHEDULER STREQUAL "native" AND (NOT USE_BOOST_FIBERS OR BOOST_
 endif ()
 if (FIBER_FC_ADAPTIVE AND FIBER_FC_SCHEDULER STREQUAL "native")
     message(FATAL_ERROR "Adaptive batches require the control or age scheduler")
+endif ()
+if (NOT FIBER_FC_EXECUTOR MATCHES "^(promise|mailbox)$")
+    message(FATAL_ERROR "FIBER_FC_EXECUTOR must be promise or mailbox")
+endif ()
+if (FIBER_FC_PIN_SERVICE AND (NOT FIBER_FC_EXECUTOR STREQUAL "mailbox" OR FIBER_FC_SCHEDULER STREQUAL "native"))
+    message(FATAL_ERROR "Service pinning requires the mailbox executor and control or age scheduler")
 endif ()
 foreach (limit FIBER_FC_BATCH_SIZE FIBER_FC_CHECK_EVERY FIBER_FC_READY_WAIT_NS)
     if (NOT "${${limit}}" MATCHES "^[1-9][0-9]*$" OR ${limit} GREATER 2147483647)
@@ -258,6 +268,7 @@ foreach (DS ${QUEUE_DS})
         target_compile_definitions(${DS_RUN} PRIVATE USE_BOOST_FIBERS)
         target_compile_definitions(${DS_RUN} PRIVATE
             FIBER_FC_SCHEDULER_MODE=${FIBER_FC_SCHEDULER_MODE}
+            FIBER_FC_DETAILED_STATS=$<BOOL:${FIBER_FC_DETAILED_STATS}>
             BENCH_BACKGROUND_FIBERS=${BENCH_BACKGROUND_FIBERS})
         if (BOOST_FIBERS_SHARED_WORK)
             target_compile_definitions(${DS_RUN} PRIVATE BOOST_FIBERS_SHARED_WORK)
@@ -292,6 +303,8 @@ foreach (DS ${QUEUE_DS})
         BENCH_YIELD_EVERY=${BENCH_YIELD_EVERY})
     if (DS STREQUAL "stack_fiber_fc" OR DS STREQUAL "queue_fiber_fc")
         target_compile_definitions(${DS_RUN} PRIVATE USE_FIBER_FC
+            FIBER_FC_MAILBOX=$<STREQUAL:${FIBER_FC_EXECUTOR},mailbox>
+            FIBER_FC_PIN_SERVICE=$<BOOL:${FIBER_FC_PIN_SERVICE}>
             FIBER_FC_BATCH_SIZE=${FIBER_FC_BATCH_SIZE}
             FIBER_FC_CHECK_EVERY=${FIBER_FC_CHECK_EVERY}
             FIBER_FC_READY_WAIT_NS=${FIBER_FC_READY_WAIT_NS}

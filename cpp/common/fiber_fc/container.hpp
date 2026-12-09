@@ -17,6 +17,7 @@ class Container {
     Executor executor_; // destroyed first, while values_ is still alive
 public:
     explicit Container(BatchPolicy policy = {}) : executor_(policy) {}
+    Container(size_t, BatchPolicy policy) : Container(policy) {}
     K push(K key) {
         return executor_.invoke([this, key] { values_.push_back(key); return key; });
     }
@@ -40,6 +41,9 @@ public:
             return it == values_.end() ? std::nullopt : std::optional<K>(*it);
         });
     }
+    K push(size_t, K key) { return push(key); }
+    std::optional<K> pop(size_t) { return pop(); }
+    std::optional<K> find(size_t, K key) { return find(key); }
     void close() { executor_.close(); }
     void begin_measurement() { executor_.begin_measurement(); }
     ExecutorStats end_measurement() { return executor_.end_measurement(); }

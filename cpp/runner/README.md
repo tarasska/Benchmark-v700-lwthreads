@@ -244,7 +244,7 @@ signals incomplete results. Other supported options include `--ds`,
 ## Delegated FC with Boost work-stealing
 
 `stack_fiber_fc` and `queue_fiber_fc` delegate operations to one service fiber per
-container. Clients park on Boost futures. The sequential storage is `vector` for
+container. By default clients park on Boost futures. The sequential storage is `vector` for
 the stack and `deque` for the queue, as in `treiber_stack_fc_opt` and `mcs_queue_fc`.
 The selected baselines now publish requests/results with acquire/release atomics;
 the stack also performs at least one combining pass with a single client.
@@ -275,6 +275,9 @@ CMake controls (Boost only; other schedulers retain their default):
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `FIBER_FC_SCHEDULER` | `native` | `native`: stock Boost work-stealing; `control`: instrumented FIFO work-stealing; `age`: same queues with inherited waiting-age priority |
+| `FIBER_FC_EXECUTOR` | `promise` | `promise`: generic callable/future API; `mailbox`: preallocated push/pop/find requests indexed by logical client ID |
+| `FIBER_FC_PIN_SERVICE` | `OFF` | Keep a busy mailbox service fiber in its carrier's local-only ready queue; requires `mailbox` and `control` or `age` |
+| `FIBER_FC_DETAILED_STATS` | `ON` | Executor and scheduler latency histograms; disabling these retains adapter latency, throughput, Jain and operation/batch counters |
 | `FIBER_FC_BATCH_SIZE` | `32` | Maximum actions before service-fiber yield |
 | `FIBER_FC_ADAPTIVE` | `OFF` | End a batch early if another locally ready fiber has waited too long; requires `control` or `age` |
 | `FIBER_FC_CHECK_EVERY` | `4` | Check scheduling pressure after this many actions |
@@ -286,9 +289,11 @@ In age mode the service inherits the oldest pending action's publication time
 when yielding between batches. A waiting client carries the publication time
 through completion until `get()` returns. Metadata travels with the fiber during
 stealing. Priority is local: an idle carrier steals, but busy carriers do not find
-the globally oldest fiber. Main/dispatcher contexts are never stolen. Both custom
+the globally oldest fiber. Adaptive feedback uses a separate FIFO of actual
+ready timestamps, not inherited request ages; checking its head is O(1).
+Main/dispatcher contexts are never stolen. Both custom
 modes use mutex-protected heaps and polling, so comparison with `native` is needed
-to quantify scheduler overhead. This prototype also allocates action/future state
+to quantify scheduler overhead. The promise executor also allocates action/future state
 per operation; the queue contains only outstanding actions, not operation history.
 
 Only the test phase is summarized in JSON. `fiber_scheduler` contains ready-to-run
@@ -377,3 +382,96 @@ concurrent submissions and close, early/late completion, exceptions, independent
 markers, preserved age, and one/four carriers for all three schedulers. Performance
 improvement remains an experimental question; compare adaptive batches with the
 best fixed batch sizes, not only with one fixed default.
+
+## Mailbox experiment
+
+`common/fiber_fc/mailbox.hpp` is the small synchronous variant for stack/queue
+commands. A marker owns an intrusive FIFO of preallocated client slots containing
+an operation code, key, result and waiting context. Publication and suspension use
+the same Boost spinlock, so completion cannot race ahead of parking. Suspended
+clients cannot be stolen. The service detaches up to B requests under one lock,
+executes the commands, then wakes completed clients. An adaptive batch puts its
+unprocessed suffix before newer requests, preserving FIFO publication order.
+There is no action/future allocation or shared statistics mutex per operation;
+the sequential storage and the benchmark adapter retain their allocation behavior.
+
+With service pinning, the custom scheduler keeps the busy service fiber local
+across bounded batches. It releases this restriction when the request queue is
+empty. Completed clients return to ordinary work-stealing. This does not reserve
+an OS thread or execute user code inside `pick_next()`. A permanently nonempty
+queue still yields after each batch. One client ID permits one outstanding call;
+join callers before measurement boundaries or destruction. This command API is
+intentionally synchronous; use the existing `Executor` for arbitrary asynchronous
+callables and futures that outlive a marker.
+
+`run_fiber_fc_mailbox_experiment.py` runs the following controlled comparisons:
+
+| Case | Purpose |
+| --- | --- |
+| `baseline` | Original FC stack/queue on native Boost WS |
+| `promise` | Previous delegated implementation on native Boost WS, B=64 |
+| `mailbox` | Compact requests on native Boost WS, B=64 |
+| `mailbox_control` | Same requests with the custom scheduler, B=64 |
+| `mailbox_local16` | Custom scheduler and local service, B=16 |
+| `mailbox_local64` | Custom scheduler and local service, B=64 |
+| `mailbox_adaptive64` | Same local service, adaptive B<=64, actual-ready threshold 10 us |
+| `mailbox_local64_light` | Same fixed B=64 with detailed internal histograms disabled |
+
+Defaults: CPUs 0–15 (override with `--cpus`), 16 carriers, clients 1/16/256/2048,
+background counts 0/16, external yield every 100 operations, five repetitions,
+1 s warmup plus 5 s measurement per process. This is 640 main runs / 64 minutes
+of warmup and measurement, plus builds, 64 smoke runs and process startup/drain.
+The scheduler is `control` for the local-service cases; request-age donation is
+not mixed into this comparison. Fixed B=16/64 provide controls for adaptation.
+
+The runner first runs the C++ correctness tests and builds all configurations.
+It then runs a short smoke campaign; a smoke failure stops the main campaign.
+The main order is shuffled across cases, background counts, client counts and
+repetitions with a recorded seed. Each result is validated against its selected
+configuration and operation counts; failed results are renamed `failed_copsN.json`.
+An existing result directory is rejected. The old runner's defaults are unchanged.
+
+From `cpp/`, inspect the plan or start the full campaign on CPUs 16–31:
+
+```sh
+python3 runner/run_fiber_fc_mailbox_experiment.py --carriers 16 --cpus 16-31 --dry-run
+
+FC_NASL=/home/tskazhenik/tskazhenik/nasl-tools
+FC_BOOST="$FC_NASL/external/boost"
+FC_MAILBOX_OUT="$PWD/runner/sweep_results/fc_mailbox_$(date +%Y%m%d_%H%M%S)"
+mkdir -p runner/sweep_results
+nohup python3 -u runner/run_fiber_fc_mailbox_experiment.py \
+  --nasl-root "$FC_NASL" --boost-root "$FC_BOOST" \
+  --carriers 16 --cpus 16-31 --results-dir "$FC_MAILBOX_OUT" \
+  > "$FC_MAILBOX_OUT.console.log" 2>&1 < /dev/null &
+printf 'Results: %s\n' "$FC_MAILBOX_OUT"
+```
+
+The runner inherits the allocator environment and records `LD_PRELOAD` and
+`MALLOC_CONF` in `allocator.json`; it does not automatically enable jemalloc.
+For a custom `--boost-root`, its existing `lib`, `lib64` and `stage/lib` directories
+are prepended to the child process's `LD_LIBRARY_PATH`, including during CTest.
+This also resolves transitive Fiber NUMA dependencies such as Boost.Filesystem.
+It also saves the CPU description, source revision/status, relevant source files
+and hashes, test/build logs, exact randomized plan, `failures.json`, and
+`exit-code.txt` (0 means the entire campaign passed). Archive the result directory
+after completion. Submodules `cpp/json` and `cpp/common/recordmgr` must already be
+initialized, and Boost must provide both Fiber and Fiber NUMA libraries.
+
+Main results are under `bg0/<case>/output/v<repeat>/<ds>/result_cops<N>.json`
+and `bg16/...`; smoke results are separate under `smoke/`. For example:
+
+```sh
+python3 runner/plot_compare.py \
+  --run "Mailbox $FC_MAILBOX_OUT/bg16/mailbox/output" \
+  --run "Local $FC_MAILBOX_OUT/bg16/mailbox_local64/output" \
+  --run "Adaptive $FC_MAILBOX_OUT/bg16/mailbox_adaptive64/output" \
+  --ds stack_fiber_fc --cores 16 \
+  --plot throughput latency_p99 background_ready_p99_ns mean_batch_size \
+  --output-dir "$FC_MAILBOX_OUT/plots"
+```
+
+Use `--cases`, `--clients`, `--background-fibers` and `--repeats` to narrow the
+campaign. `--ready-wait-ns` changes the adaptive threshold. Operation mean/p95/p99
+and Jain remain available in the `light` case; internal histogram counts are zero
+and their summaries null, explicitly marked by `detailed_stats=false`.

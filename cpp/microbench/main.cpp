@@ -542,7 +542,8 @@ void init_numa_work_stealing_thread(
 
 void construct_fiber_workers(size_t fiber_workers_cnt) {
 #if FIBER_FC_SCHEDULER_MODE != 0
-    fiber_scheduler_group = std::make_shared<fiber_fc::SchedulerGroup>(fiber_workers_cnt, FIBER_FC_SCHEDULER_MODE == 2);
+    fiber_scheduler_group = std::make_shared<fiber_fc::SchedulerGroup>(fiber_workers_cnt,
+        FIBER_FC_SCHEDULER_MODE == 2, FIBER_FC_DETAILED_STATS != 0);
 #endif
 #if defined(BOOST_FIBERS_SHARED_WORK)
     std::cout << "SHARED WORK SCHED WITH WORKERS=" << fiber_workers_cnt << std::endl;
@@ -1116,6 +1117,7 @@ int main(int argc, char** argv) {
         scheduler["carriers"] = workers.size() + 1;
         scheduler["cpu_ids"] = fiber_cpu_ids;
         scheduler["background_fibers"] = BENCH_BACKGROUND_FIBERS;
+        scheduler["detailed_stats"] = FIBER_FC_DETAILED_STATS != 0;
 #ifdef USE_FIBER_FC
         auto& fc = json["fiber_fc"];
         fc = fiber_fc::executor_json(test_executor_stats);
@@ -1123,6 +1125,10 @@ int main(int argc, char** argv) {
         fc["check_every"] = FIBER_FC_CHECK_EVERY;
         fc["ready_wait_ns"] = FIBER_FC_READY_WAIT_NS;
         fc["adaptive"] = FIBER_FC_ADAPTIVE != 0;
+        fc["executor"] = FIBER_FC_MAILBOX ? "mailbox" : "promise";
+        fc["service_pinned"] = FIBER_FC_PIN_SERVICE != 0;
+        fc["detailed_stats"] = FIBER_FC_DETAILED_STATS != 0;
+        fc["adaptive_wait_source"] = "local_ready_since";
 #endif
 #endif
         // Reuse completed-operation counters; no extra instrumentation or yields.

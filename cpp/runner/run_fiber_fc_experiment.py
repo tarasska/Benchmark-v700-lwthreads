@@ -42,7 +42,7 @@ def parse_cpus(specification, carriers):
     return cpus
 
 
-def configuration(carriers, clients, time_ms):
+def configuration(carriers, clients, time_ms, warmup_ms=0):
     def phase(loop, stop, map_type):
         return {"numThreads": carriers, "coroutines": clients, "stopCondition": stop,
                 "threadLoopBuilders": [{"quantity": carriers, "coroutines": clients,
@@ -56,8 +56,9 @@ def configuration(carriers, clients, time_ms):
     return {"range": 2048,
             "prefill": phase("PrefillInsertThreadLoopBuilder",
                              {"ClassName": "OperationCounter", "commonOperationLimit": 1024}, "IdDataMapBuilder"),
-            "warmUp": {"numThreads": 0, "coroutines": 0,
-                       "stopCondition": {"ClassName": "Timer", "workTime": 0}},
+            "warmUp": phase("StackThreadLoopBuilder", {"ClassName": "Timer", "workTime": warmup_ms}, "ArrayDataMapBuilder")
+                      if warmup_ms else {"numThreads": 0, "coroutines": 0,
+                                         "stopCondition": {"ClassName": "Timer", "workTime": 0}},
             "test": phase("StackThreadLoopBuilder", {"ClassName": "Timer", "workTime": time_ms}, "ArrayDataMapBuilder")}
 
 
