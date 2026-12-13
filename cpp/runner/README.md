@@ -475,3 +475,108 @@ Use `--cases`, `--clients`, `--background-fibers` and `--repeats` to narrow the
 campaign. `--ready-wait-ns` changes the adaptive threshold. Operation mean/p95/p99
 and Jain remain available in the `light` case; internal histogram counts are zero
 and their summaries null, explicitly marked by `detailed_stats=false`.
+
+## Load balancing after a burst of lightweight threads
+
+`run_balance_experiment.py` builds a separate Linux x86-64 driver with
+`BUILD_BALANCE_EXPERIMENT=ON`. The usual benchmark targets and their JSON
+format are unchanged. Each trial starts in a new process with the selected
+CPU mask before allocating the collection and per-client storage. Each carrier
+then binds to its assigned CPU. The driver calls the existing containers
+directly. Compare results within this experiment because the workload and
+timing differ from the older adapter sweeps.
+
+From `cpp/`, use GCC with C++20 support, CMake, GNU Make, autoconf, automake,
+libtool, Boost.Fiber and Boost.Context. Initialize `argobots` and `json` if
+missing. NASL only supplies the yield declaration. The runner uses Python's
+standard library and inherits the allocator environment.
+
+```sh
+git submodule update --init -- argobots json
+NASL=/home/tskazhenik/tskazhenik/nasl-tools
+python3 runner/run_balance_experiment.py --cpus 16-31 --dry-run
+
+mkdir -p runner/sweep_results
+OUT="$PWD/runner/sweep_results/balance_$(date +%Y%m%d_%H%M%S)"
+nohup python3 -u runner/run_balance_experiment.py \
+  --nasl-root "$NASL" --boost-root "$NASL/external/boost" \
+  --carriers 16 --cpus 16-31 --results-dir "$OUT" \
+  > "$OUT.console.log" 2>&1 < /dev/null &
+printf 'Results: %s\n' "$OUT"
+```
+
+The default run takes about 71 minutes of timed work plus compilation,
+initialization and cleanup. It starts with 64 smoke trials of 2.8 s each and then
+runs 480 trials in a seeded random order (five repeats). A failed smoke
+trial stops the campaign. Check `exit-code.txt` for 0 and `failures.json`
+for an empty list. Each invocation needs a new results directory. Copy the
+directory back after completion. On a machine with Matplotlib and NumPy run
+
+```sh
+python3 runner/plot_balance.py --results-dir "$OUT"
+```
+
+For a short pilot add `--workloads compute mcs_queue_fc --periods 64 --repeats 1`
+to the launch command. Use `--runtimes argobots` or `--runtimes boost` to run
+one backend. `--smoke-only` writes reports under `$OUT/smoke`. To reproduce
+the earlier W−1 scenario on 16 carriers, use `--initial 16 --added 2032`.
+Both counts must be multiples of the carrier count, with at most 2048 clients
+in total. The lock-free queue retains all allocated nodes until process exit.
+Allow several GiB per trial or select the other workloads on smaller machines.
+
+### Design
+
+* `--initial 64` clients start across 16 pinned carriers. After 500 ms warmup
+  and 2000 ms measurement, `--added 1024` clients arrive and the experiment
+  continues for 6000 ms. Change these intervals with `--warmup-ms`,
+  `--before-ms`, `--after-ms` and `--window-ms` (100 ms by default).
+* In `burst`, one client creates the entire wave. In `spread`, one initial
+  client per carrier creates an equal share. Boost posts on the current
+  carrier. Argobots explicitly targets the producer's original pool. The
+  producer CPU samples reveal migrations. Shared-queue variants always use
+  one queue, including in the multi-producer case.
+* `compute` uses independent xorshift calculations. `mcs_queue_fc`,
+  `treiber_stack_fc_opt` and `mcs_queue_lf` use 1024 prefilled items and
+  random 50/50 push/pop operations. FC scans the same final slot range
+  throughout. Each client yields every K completed operations
+  (`--yield-every 100`, positive), in addition to any internal yields.
+* Compare native Boost WS (`native`) and Argobots Basic (`basic`) with
+  Boost `shared` and Argobots `single`. Compare `balance` directly with
+  `control` to isolate the effect of the extra probes in each custom
+  scheduler. Only `balance` probes a rotating peer every P client dispatches
+  (`--periods 16 64 256`). A busy carrier takes one movable client if the
+  observed peer queue is at least two clients longer. Argobots reassigns
+  its pool so the next yield preserves the move. P counts dispatches, K
+  counts operations. The two intervals are independent.
+
+### Reading the results
+
+Start with `compute` to isolate scheduling from collection contention. With
+equal carrier speeds, equal service within a queue and no migration, W queues
+of sizes nᵢ give Jain = W² / (Σ nᵢ × Σ 1/nᵢ). The default `burst` would leave
+1028 clients on one carrier and four on each of the other 15, giving about
+0.063 even if every client progresses. With `spread` each carrier would have
+68 clients and Jain would be 1. Check placement and progress samples before
+interpreting deviations. Compare recovery against the throughput cost of
+probes on `spread`, where there should be little work to move.
+
+* `summary.csv` contains medians over successful repeats. `runs.csv` retains
+  individual measurements. `timeline.csv` contains one row per window per run.
+  The plots show per-window medians, with a dashed line at the scheduled arrival.
+* `after_jain` includes every admitted client, even clients with zero operations.
+  Windows overlapping creation have throughput and CPU samples but no Jain
+  index. Phase totals exclude those windows. `recovery_ms` is the end of the
+  first three consecutive complete post-arrival windows with Jain ≥ 0.90,
+  measured from scheduled arrival. Its median uses only recovered runs.
+  Always report `recovered_runs` alongside `runs`.
+* `clients_by_cpu` assigns each progressing client to the CPU of its first
+  completion in that window, in `cpu_ids` order. It is a placement sample.
+  `probes` and `proactive_moves` exclude warmup and shutdown.
+* `first_run_p99_ns` covers the creation call through first execution of a new
+  client. `yield_p99_ns` covers completed external yields after scheduled
+  arrival, including rescheduling and any time spent waiting in the ready queue.
+  Quantiles use the benchmark's latency histogram. A missing quantile can
+  indicate no samples or overflow above one second.
+* `runs/<runtime>/<scheduler[_P]>/<workload>/<placement>/vN/` contains the
+  configuration, log and result JSON. Check `after_operations_by_client`,
+  `producer_cpus`, `submission_ms` and the window samples for individual trials.

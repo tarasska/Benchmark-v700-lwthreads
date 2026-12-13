@@ -10,6 +10,11 @@ target_include_directories(fiber_cpu_affinity_test PRIVATE ../../..)
 target_compile_options(fiber_cpu_affinity_test PRIVATE -UNDEBUG)
 add_test(NAME fiber_cpu_affinity COMMAND fiber_cpu_affinity_test)
 
+add_executable(periodic_balance_test ../../../microbench/tests/periodic_balance_test.cpp)
+target_include_directories(periodic_balance_test PRIVATE ../../..)
+target_compile_options(periodic_balance_test PRIVATE -UNDEBUG)
+add_test(NAME periodic_balance COMMAND periodic_balance_test)
+
 add_executable(fiber_fc_test executor_test.cpp)
 target_include_directories(fiber_fc_test PRIVATE ../.. ../../..)
 target_link_libraries(fiber_fc_test PRIVATE Boost::fiber Boost::context Threads::Threads)

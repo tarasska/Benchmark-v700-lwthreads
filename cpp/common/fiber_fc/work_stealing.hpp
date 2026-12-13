@@ -11,6 +11,7 @@
 #include <stdexcept>
 #include <vector>
 #include "microbench/latency.h"
+#include "microbench/periodic_balance.h"
 
 namespace fiber_fc {
 
@@ -144,8 +145,16 @@ class WorkStealing : public boost::fibers::algo::algorithm_with_properties<Prope
     std::shared_ptr<SchedulerGroup> group_;
     const size_t id_;
     size_t next_victim_;
+    microbench::PeriodicBalance* balance_;
 
-    boost::fibers::context* take(size_t index, bool steal) noexcept {
+    size_t next_peer() noexcept {
+        if (next_victim_ == id_) next_victim_ = (next_victim_ + 1) % group_->queues.size();
+        const auto victim = next_victim_;
+        next_victim_ = (next_victim_ + 1) % group_->queues.size();
+        return victim;
+    }
+
+    boost::fibers::context* take(size_t index, bool steal, size_t minimum = 1) noexcept {
         auto& q = *group_->queues[index];
         std::lock_guard<std::mutex> lock(q.mutex);
         ReadyEntry entry{};
@@ -154,7 +163,7 @@ class WorkStealing : public boost::fibers::algo::algorithm_with_properties<Prope
             entry = q.pinned.front();
             std::pop_heap(q.pinned.begin(), q.pinned.end(), Later{});
             q.pinned.pop_back();
-        } else if (!q.movable.empty()) {
+        } else if (q.movable.size() >= minimum) {
             std::pop_heap(q.movable.begin(), q.movable.end(), Later{});
             entry = q.movable.back();
             q.movable.pop_back();
@@ -179,8 +188,9 @@ class WorkStealing : public boost::fibers::algo::algorithm_with_properties<Prope
     }
 
 public:
-    WorkStealing(std::shared_ptr<SchedulerGroup> group, size_t id)
-        : group_(std::move(group)), id_(id), next_victim_((id + 1) % group_->queues.size()) {
+    WorkStealing(std::shared_ptr<SchedulerGroup> group, size_t id, microbench::PeriodicBalance* balance = nullptr)
+        : group_(std::move(group)), id_(id), next_victim_((id + 1) % group_->queues.size()),
+          balance_(balance) {
         if (id_ >= group_->queues.size()) throw std::invalid_argument("invalid carrier ID");
         group_->registration.arrive_and_wait();
     }
@@ -208,15 +218,30 @@ public:
     }
 
     boost::fibers::context* pick_next() noexcept override {
-        auto* ctx = take(id_, false);
-        for (size_t n = 1; !ctx && n < group_->queues.size(); ++n) {
-            if (next_victim_ == id_) next_victim_ = (next_victim_ + 1) % group_->queues.size();
-            const auto victim = next_victim_;
-            next_victim_ = (next_victim_ + 1) % group_->queues.size();
-            ctx = take(victim, true);
+        boost::fibers::context* ctx = nullptr;
+        if (balance_ && balance_->due() && group_->queues.size() > 1) {
+            auto& local = *group_->queues[id_];
+            size_t size;
+            {
+                std::lock_guard<std::mutex> lock(local.mutex);
+                size = local.movable.size();
+            }
+            // Boost picks a successor before putting the yielding client back.
+            if (!boost::fibers::context::active()->is_context(boost::fibers::type::pinned_context)) ++size;
+            // Never hold both queue locks or move the pinned dispatcher.
+            if (size) {
+                ctx = take(next_peer(), true, size + 2);
+                if (ctx) ++balance_->moves;
+            }
         }
-        if (ctx && !ctx->is_context(boost::fibers::type::pinned_context))
+        if (!ctx) ctx = take(id_, false);
+        for (size_t n = 1; !ctx && n < group_->queues.size(); ++n) {
+            ctx = take(next_peer(), true);
+        }
+        if (ctx && !ctx->is_context(boost::fibers::type::pinned_context)) {
+            if (balance_) balance_->dispatched();
             boost::fibers::context::active()->attach(ctx);
+        }
         return ctx;
     }
 

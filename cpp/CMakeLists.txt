@@ -62,6 +62,12 @@ if (NOT BENCH_YIELD_EVERY MATCHES "^(0|[1-9][0-9]*)$"
 endif ()
 message(STATUS "Benchmark external yield interval: ${BENCH_YIELD_EVERY}")
 
+option(BUILD_BALANCE_EXPERIMENT "Build only the dynamic lightweight-thread load experiment" OFF)
+if (BUILD_BALANCE_EXPERIMENT)
+    include(microbench/balance/targets.cmake)
+    return()
+endif ()
+
 #set(SOURCE_EXE main.cpp)
 #set(CMAKE_CXX_FLAGS "-lpthread -ldl -mrtm")
 list(APPEND CMAKE_CXX_FLAGS_LIST "-lpthread -ldl -mrtm ")
