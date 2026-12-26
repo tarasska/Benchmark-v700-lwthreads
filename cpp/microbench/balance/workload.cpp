@@ -14,6 +14,9 @@ using Container = mqueue<int64_t>;
 #elif defined(BALANCE_treiber_stack_fc_opt)
 #include "ds/treiber_stack_fc_opt/stack.h"
 using Container = mstack<int64_t>;
+#elif defined(BALANCE_treiber_stack_lf)
+#include "ds/treiber_stack_lf/stack.h"
+using Container = balance::TreiberStack;
 #elif defined(BALANCE_mcs_queue_lf)
 #include "ds/mcs_queue_lf/queue.h"
 using Container = mqueue<int64_t>;
@@ -29,7 +32,11 @@ void Trial::prepare_workload() {
     g_max_threads = total();
     BENCH_CORES = carriers();
 #ifndef BALANCE_compute
+#ifdef BALANCE_treiber_stack_lf
+    collection = std::make_unique<Container>(total());
+#else
     collection = std::make_unique<Container>();
+#endif
     for (int i = 0; i < 1024; ++i) collection->push(0, i);
 #endif
 }

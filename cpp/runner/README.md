@@ -580,3 +580,43 @@ probes on `spread`, where there should be little work to move.
 * `runs/<runtime>/<scheduler[_P]>/<workload>/<placement>/vN/` contains the
   configuration, log and result JSON. Check `after_operations_by_client`,
   `producer_cpus`, `submission_ms` and the window samples for individual trials.
+
+### Paired replication with a Treiber stack
+
+From `cpp/` on the same Linux server, run
+
+```bash
+mkdir -p runner/sweep_results &&
+OUT="$PWD/runner/sweep_results/balance_treiber_$(date +%Y%m%d_%H%M%S)_$$" && {
+  nohup env -u LD_PRELOAD -u MALLOC_CONF python3 -u runner/run_treiber_pair.py \
+    --nasl-root /home/tskazhenik/tskazhenik/nasl-tools \
+    --cpus 16-23 --results-dir "$OUT" > "$OUT.log" 2>&1 < /dev/null &
+  printf 'PID %s\nLog %s.log\nArchive %s.tar.gz\n' "$!" "$OUT" "$OUT"
+}
+```
+
+The optional `treiber_stack_lf` workload uses a single Treiber stack with one
+atomic head and no internal yields. Its per-client storage retains nodes until
+all clients have joined. Allow several GiB per process. The ordinary sweep
+keeps its existing workloads by default.
+
+The paired runner builds both runtimes once. Six smoke trials, ten calibration
+trials and forty target trials take 7.4 minutes of timed work plus setup and
+cleanup. For each runtime, R is the median post-arrival throughput in five
+`control + spread` runs with 64 + 512 clients. The target is 3.55 s to equalize
+client counts in the continuous model. Before measuring recovery, the script
+writes the following periods and predicted recovery times to `forecast.csv`.
+
+* A uses 64 + 512 clients and P = max(1, round(3.55 R / (7 × 512 × 100))).
+* B uses 320 + 256 clients and twice the period of A.
+
+Both use eight carriers and an external yield every 100 operations. There are
+five AB and five BA blocks. In `main.csv`, match observations by runtime and
+repeat (block). T is the end of three consecutive full 100 ms windows with
+Jain's index at least 0.90. U requires three such windows with progress by
+every client and 71–73 clients per CPU. A client's first completed operation
+in a window determines its CPU. The main criteria per runtime are a reduction
+of median T by at least 400 ms and an absolute change of median U of at most
+200 ms. If any required time is unobserved, the respective median and the
+overall verdict remain empty. A completed run prints `DONE` with the archive
+path. The archive includes `plan.json`, raw JSON results and `summary.csv`.

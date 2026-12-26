@@ -19,7 +19,8 @@ from run_fiber_fc_mailbox_experiment import runtime_environment, write_json
 
 
 SCHEDULERS = {"argobots": ("basic", "single", "control"), "boost": ("native", "shared", "control")}
-WORKLOADS = ("compute", "mcs_queue_fc", "treiber_stack_fc_opt", "mcs_queue_lf")
+DEFAULT_WORKLOADS = ("compute", "mcs_queue_fc", "treiber_stack_fc_opt", "mcs_queue_lf")
+WORKLOADS = (*DEFAULT_WORKLOADS, "treiber_stack_lf")
 # Full-sized arrivals can take over a second on a heavily oversubscribed host.
 SMOKE_MS = dict(warmup_ms=100, before_ms=200, after_ms=2500)
 SMOKE_SECONDS = sum(SMOKE_MS.values()) / 1000
@@ -28,7 +29,7 @@ SMOKE_SECONDS = sum(SMOKE_MS.values()) / 1000
 def arguments(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runtimes", nargs="+", choices=SCHEDULERS, default=list(SCHEDULERS))
-    parser.add_argument("--workloads", nargs="+", choices=WORKLOADS, default=list(WORKLOADS))
+    parser.add_argument("--workloads", nargs="+", choices=WORKLOADS, default=list(DEFAULT_WORKLOADS))
     parser.add_argument("--periods", nargs="+", type=positive, default=[16, 64, 256],
                         help="Dispatch intervals for proactive balancing, in addition to controls")
     parser.add_argument("--carriers", type=positive, default=16)

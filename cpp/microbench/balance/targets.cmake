@@ -35,7 +35,7 @@ else ()
     target_link_libraries(balance_driver PUBLIC Boost::fiber Boost::context)
 endif ()
 
-foreach (workload compute mcs_queue_fc treiber_stack_fc_opt mcs_queue_lf)
+foreach (workload compute mcs_queue_fc treiber_stack_fc_opt mcs_queue_lf treiber_stack_lf)
     add_executable(balance_${workload} microbench/balance/workload.cpp)
     target_compile_definitions(balance_${workload} PRIVATE BALANCE_${workload} WORKLOAD_NAME="${workload}")
     target_link_libraries(balance_${workload} PRIVATE balance_driver)
